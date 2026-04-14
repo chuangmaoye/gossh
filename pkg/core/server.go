@@ -8,6 +8,7 @@ type Address struct {
 	Key        string
 	ServerName string
 	Pem        string
+	Jmp        []string
 }
 
 type Server struct {

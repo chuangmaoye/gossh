@@ -263,6 +263,104 @@ func (c Cli) NewSession() (*ssh.Session, error) {
 	return session, nil
 }
 
+// NewWithClient 通过已有的SSH客户端连接到目标服务器（用于跳板机场景）
+func NewWithClient(jumpClient *ssh.Client, ip, username, password, pem string, port ...int) (*Cli, error) {
+	cli := new(Cli)
+	cli.IP = ip
+	cli.Username = username
+	cli.Password = password
+	cli.Pem = pem
+	if len(port) <= 0 {
+		cli.Port = 22
+	} else {
+		cli.Port = port[0]
+	}
+
+	// 通过跳板机连接
+	targetAddr := fmt.Sprintf("%s:%d", ip, cli.Port)
+	conn, err := jumpClient.Dial("tcp", targetAddr)
+	if err != nil {
+		return nil, fmt.Errorf("通过跳板机连接 %s 失败: %w", targetAddr, err)
+	}
+
+	var targetConfig *ssh.ClientConfig
+	if pem != "" {
+		// 使用 PEM key 认证
+		targetConfig, err = createPublicKeyConfig(username, pem)
+	} else {
+		// 使用密码认证
+		targetConfig = &ssh.ClientConfig{
+			User: username,
+			Auth: []ssh.AuthMethod{ssh.Password(password)},
+			HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+				return nil
+			},
+			Timeout: 30 * time.Second,
+		}
+	}
+
+	ncc, chans, reqs, err := ssh.NewClientConn(conn, targetAddr, targetConfig)
+	if err != nil {
+		return nil, fmt.Errorf("创建SSH连接失败: %w", err)
+	}
+
+	cli.Client = ssh.NewClient(ncc, chans, reqs)
+	return cli, nil
+}
+
+// createPublicKeyConfig 创建公钥认证的SSH配置
+func createPublicKeyConfig(username, pemPath string) (*ssh.ClientConfig, error) {
+	privateKeyBytes, err := os.ReadFile(pemPath)
+	if err != nil {
+		return nil, fmt.Errorf("读取PEM文件失败: %w", err)
+	}
+
+	key, err := ssh.ParsePrivateKey(privateKeyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("解析PEM密钥失败: %w", err)
+	}
+
+	return &ssh.ClientConfig{
+		User: username,
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(key)},
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			return nil
+		},
+		Timeout: 30 * time.Second,
+	}, nil
+}
+
+// connectThroughJump 通过跳板机连接到目标服务器
+func (c Cli) connectThroughJump(jumpClient *ssh.Client, targetHost, targetPort, targetUser, targetPassword string) (*ssh.Client, error) {
+	// 创建到目标服务器的连接
+	targetAddr := net.JoinHostPort(targetHost, targetPort)
+	conn, err := jumpClient.Dial("tcp", targetAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	// 配置目标服务器的SSH认证
+	targetConfig := &ssh.ClientConfig{
+		User: targetUser,
+		Auth: []ssh.AuthMethod{
+			ssh.Password(targetPassword),
+		},
+		Timeout: 30 * time.Second,
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			return nil // 生产环境中应验证主机密钥
+		},
+	}
+
+	// 创建目标服务器的SSH客户端
+	ncc, chans, reqs, err := ssh.NewClientConn(conn, targetAddr, targetConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	client := ssh.NewClient(ncc, chans, reqs)
+	return client, nil
+}
+
 func (c Cli) ProxyTerminal(port string) error {
 	sigChan := make(chan os.Signal, 1)
 	// 使用signal.Notify函数将收到的信号发送到sigChan
@@ -468,5 +566,59 @@ func (c Cli) NewMultipleHostsReverseProxy(targets []*url.URL) *httputil.ReverseP
 				return net.Dial(network, addr)
 			},
 		},
+	}
+}
+
+// ServerLookupFunc 定义查找服务器的函数类型
+type ServerLookupFunc func(key string) (Address, bool)
+
+// NewCliWithJump 通过跳板机连接到目标服务器（支持多级跳板机链式跳转）
+// getServerByKey 用于查找跳板机配置
+func NewCliWithJump(addr Address, getServerByKey ServerLookupFunc) (*Cli, error) {
+	var jumpCli *Cli
+	var err error
+
+	// 逐级连接跳板机
+	for i, jumpKey := range addr.Jmp {
+		jumpAddr, found := getServerByKey(jumpKey)
+		if !found {
+			return nil, fmt.Errorf("未找到跳板机: %s", jumpKey)
+		}
+
+		if i == 0 {
+			// 第一级跳板机：直接连接
+			if len(jumpAddr.Jmp) > 0 {
+				jumpCli, err = NewCliWithJump(jumpAddr, getServerByKey)
+			} else {
+				jumpCli, err = New(jumpAddr.IP, jumpAddr.Name, jumpAddr.Password, jumpAddr.Pem, jumpAddr.Port)
+			}
+		} else {
+			// 后续跳板机：通过前一级的跳板机连接
+			// 如果跳板机本身又有上游跳板机，递归处理
+			if len(jumpAddr.Jmp) > 0 {
+				jumpCli, err = NewCliWithJump(jumpAddr, getServerByKey)
+			} else {
+				jumpCli, err = NewWithClient(jumpCli.Client, jumpAddr.IP, jumpAddr.Name, jumpAddr.Password, jumpAddr.Pem, jumpAddr.Port)
+			}
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("连接跳板机 %s 失败: %w", jumpKey, err)
+		}
+	}
+
+	// 最后连接到目标服务器
+	return NewWithClient(jumpCli.Client, addr.IP, addr.Name, addr.Password, addr.Pem, addr.Port)
+}
+
+// serverLookupFuncFromSlice 从地址切片创建查找函数
+func serverLookupFuncFromSlice(addrs []Address) ServerLookupFunc {
+	return func(key string) (Address, bool) {
+		for _, addr := range addrs {
+			if addr.Key == key {
+				return addr, true
+			}
+		}
+		return Address{}, false
 	}
 }

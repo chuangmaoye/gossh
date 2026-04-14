@@ -54,7 +54,7 @@ func Copy(args ...string) error {
 			return errors.New("服务不存在请重新输入")
 		}
 	}
-	cmd, err = command.GetCmd(srcType, srcAddr)
+	cmd, err = command.GetCmd(srcType, srcAddr, SshConfig.Addresss)
 	if err != nil {
 		return err
 	}
@@ -71,7 +71,7 @@ func Copy(args ...string) error {
 		dstObj := CopyDstObj{}
 		vs := strings.Split(v, ":")
 		if len(vs) < 2 {
-			dstcmd, err := command.GetCmd(e.FILE_LOCATION_LOCAL, core.Address{})
+			dstcmd, err := command.GetCmd(e.FILE_LOCATION_LOCAL, core.Address{}, nil)
 			if err != nil {
 				return err
 			}
@@ -82,7 +82,7 @@ func Copy(args ...string) error {
 			continue
 		}
 		if addr, ok := ServerAddresss[vs[0]]; ok {
-			dstcmd, err := command.GetCmd(e.FILE_LOCATION_REMOTE, addr)
+			dstcmd, err := command.GetCmd(e.FILE_LOCATION_REMOTE, addr, SshConfig.Addresss)
 			if err != nil {
 				return err
 			}
@@ -152,7 +152,7 @@ func CopyDir(args ...string) error {
 			return errors.New("服务不存在请重新输入")
 		}
 	}
-	cmd, err = command.GetCmd(srcType, srcAddr)
+	cmd, err = command.GetCmd(srcType, srcAddr, SshConfig.Addresss)
 	if err != nil {
 		return err
 	}
@@ -179,7 +179,7 @@ func CopyDir(args ...string) error {
 		vs := strings.Split(v, ":")
 		if len(vs) < 2 {
 
-			dstcmd, err := command.GetCmd(e.FILE_LOCATION_LOCAL, core.Address{})
+			dstcmd, err := command.GetCmd(e.FILE_LOCATION_LOCAL, core.Address{}, nil)
 			if err != nil {
 				return err
 			}
@@ -190,7 +190,7 @@ func CopyDir(args ...string) error {
 			continue
 		}
 		if addr, ok := ServerAddresss[vs[0]]; ok {
-			dstcmd, err := command.GetCmd(e.FILE_LOCATION_REMOTE, addr)
+			dstcmd, err := command.GetCmd(e.FILE_LOCATION_REMOTE, addr, SshConfig.Addresss)
 			if err != nil {
 				return err
 			}

@@ -63,6 +63,11 @@ func ShowServers() {
 	}
 }
 
+// GetConfigAddress 返回所有服务器配置
+func GetConfigAddress() []core.Address {
+	return SshConfig.Addresss
+}
+
 var RootCmd = &cobra.Command{
 	Use:   "gossh",
 	Short: ``,
