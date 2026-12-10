@@ -40,6 +40,7 @@ func DisableSystemProxy() error {
 
 // setWindowsProxy 设置Windows系统代理
 func setWindowsProxy(config ProxyConfig) error {
+	return nil
 	// 启用代理
 	cmd := exec.Command("reg", "add",
 		"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
@@ -141,7 +142,7 @@ func disableMacOSProxy() error {
 	return nil
 }
 
-// getMacNetworkService 获取macOS网络服务名称
+// getMacNetworkService 获取macOS网络服务名称，只返回已启用的服务
 func getMacNetworkService() []string {
 	cmd := exec.Command("networksetup", "-listallnetworkservices")
 	output, err := cmd.Output()
@@ -149,9 +150,15 @@ func getMacNetworkService() []string {
 		return []string{}
 	}
 
-	// 解析输出，获取第一个启用的网络服务
-
-	services := strings.Split(string(output), "\n")
-
+	services := make([]string, 0)
+	for _, line := range strings.Split(string(output), "\n") {
+		line = strings.TrimSpace(line)
+		// 跳过空行、说明文字，以及带 * 的已禁用服务，
+		// 否则会被当成服务名传给 networksetup 而报错
+		if line == "" || strings.HasPrefix(line, "*") || strings.HasPrefix(line, "An asterisk") {
+			continue
+		}
+		services = append(services, line)
+	}
 	return services
 }

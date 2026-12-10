@@ -25,6 +25,8 @@ var (
 	Threads        int
 	Replace        bool
 	Port           string
+	NoSystemProxy  bool
+	DNSServer      string
 )
 
 func init() {
@@ -48,6 +50,8 @@ func init() {
 	serveCmd.Flags().StringVarP(&Config, "config", "c", "", "配置文件")
 	RootCmd.Flags().StringVarP(&Config, "config", "c", "", "配置文件")
 	porxyCmd.Flags().StringVarP(&Port, "port", "p", "8080", "端口")
+	porxyCmd.Flags().BoolVarP(&NoSystemProxy, "no-system-proxy", "n", false, "只启动本地代理，不修改系统代理（与 ClashX 等共存时使用）")
+	porxyCmd.Flags().StringVar(&DNSServer, "dns", "", "通过隧道使用的 DNS 服务器，如 8.8.8.8:53（服务端 DNS 被污染时使用）")
 }
 
 func GetCurrentDir() string {
@@ -153,13 +157,13 @@ var porxyCmd = &cobra.Command{
 			if err != nil {
 				if addr, ok := ServerAddresss[args[0]]; ok {
 					fmt.Println(addr.ServerName)
-					ProxyTerminal(addr, Port)
+					ProxyTerminal(addr, Port, !NoSystemProxy)
 				} else {
 					fmt.Println("服务不存在请重新输入！")
 				}
 			} else if len(SshConfig.Addresss) > index {
 				fmt.Println(SshConfig.Addresss[index].ServerName)
-				ProxyTerminal(SshConfig.Addresss[index], Port)
+				ProxyTerminal(SshConfig.Addresss[index], Port, !NoSystemProxy)
 			} else {
 				fmt.Println("服务不存在请重新输入！")
 			}

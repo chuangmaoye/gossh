@@ -78,7 +78,7 @@ func NewWithJump(addr core.Address) (*core.Cli, error) {
 }
 
 // ProxyTerminal 通过跳板机连接到目标服务器并启动代理
-func ProxyTerminal(addr core.Address, port string) error {
+func ProxyTerminal(addr core.Address, port string, setSystemProxy bool) error {
 	var cli *core.Cli
 	var err error
 
@@ -94,7 +94,19 @@ func ProxyTerminal(addr core.Address, port string) error {
 		return err
 	}
 
+	// 优先使用命令行参数，其次使用服务器配置里的 dns
+	dns := DNSServer
+	if dns == "" {
+		dns = addr.DNS
+	}
+	if dns != "" {
+		if err := cli.SetDNSServer(dns); err != nil {
+			fmt.Println("DNS 配置错误:", err)
+			return err
+		}
+	}
+
 	time.Sleep(1 * time.Second)
 
-	return cli.ProxyTerminal(port)
+	return cli.ProxyTerminal(port, setSystemProxy)
 }

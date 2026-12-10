@@ -9,6 +9,7 @@ type Address struct {
 	ServerName string
 	Pem        string
 	Jmp        []string
+	DNS        string //通过隧道解析域名所用的 DNS 服务器（IP 或 IP:端口），留空则用服务端 DNS
 }
 
 type Server struct {
