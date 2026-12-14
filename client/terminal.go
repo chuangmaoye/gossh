@@ -105,6 +105,15 @@ func ProxyTerminal(addr core.Address, port string, setSystemProxy bool) error {
 			return err
 		}
 	}
+	cli.SetRotateInterval(RotateInterval)
+	poolSize := PoolSize
+	if poolSize < 1 {
+		poolSize = 1
+	}
+	if poolSize > 8 {
+		poolSize = 8
+	}
+	cli.SetPoolSize(poolSize)
 
 	time.Sleep(1 * time.Second)
 

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -31,19 +33,24 @@ type Cli struct {
 	Password string //密码
 	Port     int    //端口号
 	Pem      string
-	Client   *ssh.Client //ssh客户端，读写需经 getClient/invalidateClient，受 mu 保护
+	Client   *ssh.Client //兼容字段，等于第一条连接（受 mu 保护）
 
-	mu            sync.RWMutex                //保护 Client 等可重建状态
-	dialFunc      func() (*ssh.Client, error) //重建底层连接的方法，跳板机场景会重新走跳板机
-	keepAliveStop chan struct{}               //当前连接的心跳协程退出信号
-	lastDialErr   error                       //最近一次重连失败的错误
-	lastDialAt    time.Time                   //最近一次重连失败的时间
+	mu          sync.RWMutex                //保护连接池等可重建状态
+	conns       []*connHolder               //SSH 连接池
+	nextConn    int                         //通道分配轮询下标
+	poolSize    int                         //连接数，>=1；代理模式可设为多条
+	closed      bool                        //是否已关闭，防止关停后还在建连
+	rotateAfter time.Duration               //连接最长存活时间，超过后择机重建（0 表示不重建）
+	dialFunc    func() (*ssh.Client, error) //重建底层连接的方法，跳板机场景会重新走跳板机
 
 	transport *http.Transport //复用 direct-tcpip 通道，负责 keep-alive 与空闲回收，受 mu 保护
 
-	dnsServer string                   //通过隧道使用的 DNS 服务器（IP:port），空表示交给服务端解析
-	dnsMu     sync.RWMutex             //保护 dnsServer/dnsCache
-	dnsCache  map[string]dnsCacheEntry //域名解析缓存
+	dnsServer    string                   //通过隧道使用的 DNS 服务器（IP:port），空表示未启用
+	dohURL       string                   //DoH 端点（https://ip/dns-query），优先于 dnsServer
+	dohTransport *http.Transport          //DoH 请求复用连接
+	dnsMu        sync.RWMutex             //保护 dnsServer/dohURL/dnsCache/dnsPending
+	dnsCache     map[string]dnsCacheEntry //域名解析缓存
+	dnsPending   map[string]*dnsCall      //进行中的解析请求，用于合并并发查询
 }
 
 // dnsCacheEntry 域名解析缓存项
@@ -52,13 +59,58 @@ type dnsCacheEntry struct {
 	expire time.Time
 }
 
+// dnsCall 一次进行中的解析请求
+type dnsCall struct {
+	done  chan struct{}
+	addrs []string
+	err   error
+}
+
+// clientState 记录一条 SSH 连接上的活动通道数，用于安全地重建连接：
+// 有在途传输时不打断，等它结束后再关闭旧连接。
+type clientState struct {
+	client    *ssh.Client
+	active    int32 //活动通道数
+	retired   int32 //是否已退役（退役后最后一个通道关闭时关闭连接）
+	createdAt time.Time
+}
+
+// trackedConn 在通道关闭时更新所属连接的活跃计数
+type trackedConn struct {
+	net.Conn
+	state *clientState
+	once  sync.Once
+}
+
+func (c *trackedConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() {
+		if atomic.AddInt32(&c.state.active, -1) == 0 && atomic.LoadInt32(&c.state.retired) == 1 {
+			c.state.client.Close()
+		}
+	})
+	return err
+}
+
+// CloseWrite 透传给底层连接，保持半关闭语义
+func (c *trackedConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
+
 const (
 	// keepAliveInterval 心跳探测间隔
 	keepAliveInterval = 15 * time.Second
 	// keepAliveTimeout 单次心跳探测的超时时间
-	keepAliveTimeout = 15 * time.Second
+	keepAliveTimeout = 10 * time.Second
 	// keepAliveMaxTimeouts 连续多少次探测超时才判定连接失效并重建
-	keepAliveMaxTimeouts = 3
+	keepAliveMaxTimeouts = 2
+	// livenessProbeTimeout 通道建立超时后，复核底层连接是否还活着的超时时间
+	livenessProbeTimeout = 8 * time.Second
+	// rotateGrace 退役连接上在途传输的最长保留时间，超时强制回收，避免泄漏
+	rotateGrace = 10 * time.Minute
 	// tunnelDialTimeout 通过 SSH 建立一条 direct-tcpip 通道的超时时间。
 	// 目标侧可能很慢，超时偏短会把本来能成功的请求变成失败。
 	tunnelDialTimeout = 30 * time.Second
@@ -271,18 +323,6 @@ func (c *Cli) dialDirect() (*ssh.Client, error) {
 	return sshClient, nil
 }
 
-// installClient 使用 dial 建立连接并替换当前连接，同时启动心跳探测
-func (c *Cli) installClient(dial func() (*ssh.Client, error)) error {
-	client, err := dial()
-	if err != nil {
-		return err
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.replaceClientLocked(client)
-	return nil
-}
-
 // setDialFunc 注册重建底层连接的方法，跳板机场景下重连需要重新走跳板机
 func (c *Cli) setDialFunc(dial func() (*ssh.Client, error)) {
 	c.mu.Lock()
@@ -290,85 +330,7 @@ func (c *Cli) setDialFunc(dial func() (*ssh.Client, error)) {
 	c.mu.Unlock()
 }
 
-// getClient 返回可用的 SSH 客户端，不存在时惰性重建
-func (c *Cli) getClient() (*ssh.Client, error) {
-	c.mu.RLock()
-	client := c.Client
-	c.mu.RUnlock()
-	if client != nil {
-		return client, nil
-	}
-	return c.reconnect()
-}
-
-// reconnect 重新建立底层 SSH 连接，并发调用时只会真正重连一次
-func (c *Cli) reconnect() (*ssh.Client, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.Client != nil {
-		return c.Client, nil
-	}
-	// 刚重连失败过就先直接返回错误，避免所有请求排队串行重拨
-	if c.lastDialErr != nil && time.Since(c.lastDialAt) < reconnectCooldown {
-		return nil, c.lastDialErr
-	}
-
-	dial := c.dialFunc
-	if dial == nil {
-		dial = c.dialDirect
-	}
-	client, err := dial()
-	if err != nil {
-		c.lastDialErr = err
-		c.lastDialAt = time.Now()
-		return nil, err
-	}
-	c.replaceClientLocked(client)
-	return client, nil
-}
-
-// invalidateClient 丢弃已失效的 SSH 连接，下一次 getClient 会触发重连。
-// 传入的 client 必须仍是当前连接，避免误关掉别处刚重建好的连接。
-// 关闭动作放在锁外执行：底层 TCP 已经黑洞时，关闭通道可能阻塞在写 SSH 报文上，
-// 持锁关闭会把所有请求一起卡死。
-func (c *Cli) invalidateClient(client *ssh.Client) {
-	c.mu.Lock()
-	if c.Client == nil || c.Client != client {
-		c.mu.Unlock()
-		return
-	}
-	stop := c.keepAliveStop
-	c.keepAliveStop = nil
-	c.Client = nil
-	transport := c.transport
-	c.mu.Unlock()
-
-	if stop != nil {
-		close(stop)
-	}
-	// 先关底层连接，阻塞在写 SSH 报文上的调用会立刻返回
-	client.Close()
-	if transport != nil {
-		transport.CloseIdleConnections()
-	}
-}
-
-// replaceClientLocked 替换当前连接：关闭旧连接、切换心跳协程。调用方需持有写锁
-func (c *Cli) replaceClientLocked(client *ssh.Client) {
-	c.lastDialErr = nil
-	if c.keepAliveStop != nil {
-		close(c.keepAliveStop)
-		c.keepAliveStop = nil
-	}
-	if c.Client != nil && c.Client != client {
-		c.Client.Close()
-	}
-	c.Client = client
-
-	stop := make(chan struct{})
-	c.keepAliveStop = stop
-	go c.keepAlive(client, stop)
-}
+// 连接池的创建、轮询、失效处理见 connpool.go
 
 // keepAlive 定时发送探测包，保持 NAT/防火墙会话，并在确认连接失效时重建。
 // 判定要足够保守：丢包、链路拥塞都可能让探测超时，误杀健康连接会打断所有在途传输。
@@ -411,6 +373,17 @@ func (c *Cli) keepAlive(client *ssh.Client, stop <-chan struct{}) {
 		c.invalidateClient(client)
 		return
 	}
+}
+
+// probeClientAlive 判断底层连接是否仍然可用。
+// 全局 keepalive 请求有回复即认为存活；超时后再用一次通道请求复核，
+// 避免服务端不回复全局请求（或探测包丢失）时误判。
+func probeClientAlive(client *ssh.Client, timeout time.Duration) bool {
+	err, timedOut := sendKeepAlive(client, timeout)
+	if err == nil {
+		return true
+	}
+	return timedOut && channelProbe(client, timeout)
 }
 
 // sendKeepAlive 发送一次 keepalive 探测，带超时保护。
@@ -504,8 +477,6 @@ func (c *Cli) dialThroughTunnel(addr string) (net.Conn, error) {
 		log.Printf("通过隧道解析 %s 失败，回退到服务端解析: %v", host, err)
 		return c.dialTunnelAddr(addr)
 	}
-	// 很多服务器只有 IPv4 出口，优先尝试 IPv4，避免 AAAA 记录导致整站不可用
-	ips = sortAddrsPreferIPv4(ips)
 	if len(ips) > dnsMaxAddrs {
 		ips = ips[:dnsMaxAddrs]
 	}
@@ -521,26 +492,10 @@ func (c *Cli) dialThroughTunnel(addr string) (net.Conn, error) {
 	return nil, fmt.Errorf("%s（解析为 %s）连接失败: %w", addr, strings.Join(ips, ","), lastErr)
 }
 
-// sortAddrsPreferIPv4 把 IPv4 地址排在前面，IPv6 排在后面
-func sortAddrsPreferIPv4(addrs []string) []string {
-	out := make([]string, 0, len(addrs))
-	for _, a := range addrs {
-		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
-			out = append(out, a)
-		}
-	}
-	for _, a := range addrs {
-		if ip := net.ParseIP(a); ip == nil || ip.To4() == nil {
-			out = append(out, a)
-		}
-	}
-	return out
-}
-
 func (c *Cli) dnsEnabled() bool {
 	c.dnsMu.RLock()
 	defer c.dnsMu.RUnlock()
-	return c.dnsServer != ""
+	return c.dnsServer != "" || c.dohURL != ""
 }
 
 // dialTunnelAddr 按给定地址建立一条 direct-tcpip 通道。
@@ -549,25 +504,30 @@ func (c *Cli) dnsEnabled() bool {
 // 绝不能因为单个目标失败就丢弃整条 SSH 连接，否则会打断其它所有在途隧道。
 // 只有底层连接明确不可用时才重建并重试一次。
 func (c *Cli) dialTunnelAddr(addr string) (net.Conn, error) {
-	client, err := c.getClient()
+	client, state, err := c.getClientState()
 	if err != nil {
 		return nil, fmt.Errorf("SSH 连接不可用: %w", err)
 	}
 
 	conn, err := dialThroughClient(client, addr, tunnelDialTimeout)
 	if err == nil {
-		return conn, nil
+		return trackConn(conn, state), nil
 	}
 
 	var openErr *ssh.OpenChannelError
-	if errors.As(err, &openErr) || errors.Is(err, errTunnelDialTimeout) {
+	if errors.As(err, &openErr) {
+		// 服务端明确拒绝（目标不可达、端口不允许等），说明 SSH 连接是好的
+		return nil, fmt.Errorf("通过 SSH 隧道连接 %s 失败: %w", addr, err)
+	}
+	if errors.Is(err, errTunnelDialTimeout) && probeClientAlive(client, livenessProbeTimeout) {
+		// 控制面仍有响应，属于目标侧慢，重建也没有意义
 		return nil, fmt.Errorf("通过 SSH 隧道连接 %s 失败: %w", addr, err)
 	}
 
-	// 其余错误（连接已关闭等）说明底层连接不可用，重建后重试一次
+	// 其余情况（连接已关闭、通道超时且探活也失败）说明链路已不可用，立刻换新连接重试
 	log.Printf("SSH 隧道底层连接异常，重建后重试: %v", err)
 	c.invalidateClient(client)
-	client, err = c.getClient()
+	client, state, err = c.getClientState()
 	if err != nil {
 		return nil, fmt.Errorf("SSH 连接不可用: %w", err)
 	}
@@ -575,18 +535,38 @@ func (c *Cli) dialTunnelAddr(addr string) (net.Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("通过 SSH 隧道连接 %s 失败: %w", addr, err)
 	}
-	return conn, nil
+	return trackConn(conn, state), nil
 }
 
-// SetDNSServer 设置通过隧道解析域名所用的 DNS 服务器。
-// 必须是 IP 地址（可省略端口，默认 53），例如 "8.8.8.8" 或 "1.1.1.1:53"；
-// 传空字符串表示恢复为由服务端解析。
+// SetDNSServer 设置通过隧道解析域名所用的 DNS。
+// 支持两种形式：
+//   - TCP DNS："8.8.8.8" 或 "1.1.1.1:53"
+//   - DoH："https://1.1.1.1/dns-query"（走 443，适合 53 端口被限制的网络）
+//
+// 地址必须是 IP（避免解析自身）。传空字符串表示恢复为由服务端解析。
 func (c *Cli) SetDNSServer(server string) error {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+
+	c.dnsServer = ""
+	c.dohURL = ""
+	c.dohTransport = nil
+	c.dnsCache = nil
+	c.dnsPending = nil
+
 	if server == "" {
-		c.dnsMu.Lock()
-		c.dnsServer = ""
-		c.dnsCache = nil
-		c.dnsMu.Unlock()
+		return nil
+	}
+
+	if strings.HasPrefix(server, "http://") || strings.HasPrefix(server, "https://") {
+		u, err := url.Parse(server)
+		if err != nil || u.Host == "" {
+			return fmt.Errorf("DoH 地址不合法: %s", server)
+		}
+		if net.ParseIP(u.Hostname()) == nil {
+			return fmt.Errorf("DoH 地址必须使用 IP（避免解析自身），例如 https://1.1.1.1/dns-query: %s", server)
+		}
+		c.dohURL = server
 		return nil
 	}
 
@@ -598,30 +578,64 @@ func (c *Cli) SetDNSServer(server string) error {
 	if net.ParseIP(host) == nil {
 		return fmt.Errorf("DNS 服务器必须是 IP 地址（避免解析自身），例如 8.8.8.8:53: %s", server)
 	}
-
-	c.dnsMu.Lock()
 	c.dnsServer = net.JoinHostPort(host, port)
-	c.dnsCache = make(map[string]dnsCacheEntry)
-	c.dnsMu.Unlock()
 	return nil
 }
 
-// lookupHost 通过 SSH 隧道向配置的 DNS 服务器查询域名。
-// DNS 请求走 direct-tcpip 通道（DNS over TCP），因此不受本地或服务端 DNS 的影响。
+// lookupHost 通过 SSH 隧道解析域名，结果会缓存；并发的相同域名只真正查询一次。
 func (c *Cli) lookupHost(host string) ([]string, error) {
-	c.dnsMu.RLock()
-	server := c.dnsServer
+	c.dnsMu.Lock()
 	if entry, ok := c.dnsCache[host]; ok && time.Now().Before(entry.expire) {
 		addrs := append([]string(nil), entry.addrs...)
-		c.dnsMu.RUnlock()
+		c.dnsMu.Unlock()
 		return addrs, nil
 	}
-	c.dnsMu.RUnlock()
-
-	if server == "" {
+	if call, ok := c.dnsPending[host]; ok {
+		c.dnsMu.Unlock()
+		<-call.done
+		return call.addrs, call.err
+	}
+	server, doh := c.dnsServer, c.dohURL
+	if server == "" && doh == "" {
+		c.dnsMu.Unlock()
 		return nil, fmt.Errorf("未配置隧道 DNS")
 	}
+	call := &dnsCall{done: make(chan struct{})}
+	if c.dnsPending == nil {
+		c.dnsPending = make(map[string]*dnsCall)
+	}
+	c.dnsPending[host] = call
+	c.dnsMu.Unlock()
 
+	start := time.Now()
+	var addrs []string
+	var err error
+	if doh != "" {
+		addrs, err = c.dohLookup(host, doh)
+	} else {
+		addrs, err = c.tcpLookup(host, server)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		log.Printf("通过隧道解析 %s 耗时 %s（err=%v）", host, elapsed, err)
+	}
+
+	c.dnsMu.Lock()
+	delete(c.dnsPending, host)
+	if err == nil && len(addrs) > 0 {
+		if c.dnsCache == nil {
+			c.dnsCache = make(map[string]dnsCacheEntry)
+		}
+		c.dnsCache[host] = dnsCacheEntry{addrs: append([]string(nil), addrs...), expire: time.Now().Add(dnsCacheTTL)}
+	}
+	c.dnsMu.Unlock()
+
+	call.addrs, call.err = addrs, err
+	close(call.done)
+	return addrs, err
+}
+
+// tcpLookup 通过隧道走 DNS over TCP 解析
+func (c *Cli) tcpLookup(host, server string) ([]string, error) {
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -640,21 +654,91 @@ func (c *Cli) lookupHost(host string) ([]string, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
 	defer cancel()
-	addrs, err := resolver.LookupHost(ctx, host)
+	// 只查 A 记录：服务器普遍只有 IPv4 出口，也减少一次 DNS 往返
+	ips, err := resolver.LookupIP(ctx, "ip4", host)
 	if err != nil {
 		return nil, err
 	}
-	if len(addrs) == 0 {
+	if len(ips) == 0 {
 		return nil, fmt.Errorf("%s 没有解析结果", host)
 	}
-
-	c.dnsMu.Lock()
-	if c.dnsCache == nil {
-		c.dnsCache = make(map[string]dnsCacheEntry)
+	addrs := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		addrs = append(addrs, ip.String())
 	}
-	c.dnsCache[host] = dnsCacheEntry{addrs: append([]string(nil), addrs...), expire: time.Now().Add(dnsCacheTTL)}
-	c.dnsMu.Unlock()
 	return addrs, nil
+}
+
+// dohLookup 通过隧道走 DNS over HTTPS（JSON 接口）解析。
+// 443 端口通常不受限制，比 TCP 53 稳定得多。
+func (c *Cli) dohLookup(host, endpoint string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+	defer cancel()
+
+	sep := "?"
+	if strings.Contains(endpoint, "?") {
+		sep = "&"
+	}
+	u := endpoint + sep + "name=" + url.QueryEscape(host) + "&type=A"
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/dns-json")
+
+	resp, err := c.dohClient().Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("DoH 返回 HTTP %d", resp.StatusCode)
+	}
+
+	var body struct {
+		Status int `json:"Status"`
+		Answer []struct {
+			Type int    `json:"type"`
+			Data string `json:"data"`
+		} `json:"Answer"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return nil, fmt.Errorf("解析 DoH 响应失败: %w", err)
+	}
+	if body.Status != 0 {
+		return nil, fmt.Errorf("DoH 查询失败，状态码 %d", body.Status)
+	}
+
+	addrs := make([]string, 0, len(body.Answer))
+	for _, a := range body.Answer {
+		if a.Type == 1 {
+			addrs = append(addrs, a.Data)
+		}
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("%s 没有 A 记录", host)
+	}
+	return addrs, nil
+}
+
+// dohClient 返回走 SSH 隧道的 DoH 客户端，连接会被复用
+func (c *Cli) dohClient() *http.Client {
+	c.dnsMu.Lock()
+	defer c.dnsMu.Unlock()
+	if c.dohTransport == nil {
+		c.dohTransport = &http.Transport{
+			Proxy: nil,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				// DoH 端点必须是 IP，这里直接建通道，不能再次解析域名（否则递归）
+				return c.dialTunnelAddr(addr)
+			},
+			DisableCompression:  true,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     90 * time.Second,
+		}
+	}
+	return &http.Client{Transport: c.dohTransport, Timeout: dnsLookupTimeout}
 }
 
 // deadlineConn 给不支持 deadline 的连接补一个到期自动关闭的行为
@@ -791,6 +875,99 @@ func connectThroughJump(jumpClient *ssh.Client, targetAddr, targetUser, targetPa
 	return ssh.NewClient(ncc, chans, reqs), nil
 }
 
+// SetRotateInterval 设置 SSH 连接的最长存活时间，超过后会在空闲时重建；0 表示不主动重建。
+// 跨境链路长期复用一个 TCP 流时容易被限速或拥塞，定期换一条新流通常更稳定。
+func (c *Cli) SetRotateInterval(d time.Duration) {
+	c.mu.Lock()
+	c.rotateAfter = d
+	c.mu.Unlock()
+}
+
+func (c *Cli) rotateInterval() time.Duration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.rotateAfter
+}
+
+func (c *Cli) rotateLoop(stop <-chan struct{}) {
+	interval := c.rotateInterval() / 4
+	if interval > 30*time.Second || interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if interval < 5*time.Second {
+		interval = 5 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			c.rotateIfDue()
+		}
+	}
+}
+
+// rotateIfDue 每条连接使用超过设定时长后把它退役：新请求走新连接，
+// 旧连接上的在途传输继续完成，全部结束后再关闭，超过宽限期则强制回收。
+func (c *Cli) rotateIfDue() {
+	rotateAfter := c.rotateInterval()
+	if rotateAfter <= 0 {
+		return
+	}
+	c.mu.RLock()
+	conns := append([]*connHolder(nil), c.conns...)
+	transport := c.transport
+	c.mu.RUnlock()
+
+	for _, h := range conns {
+		h.mu.Lock()
+		if h.client == nil || h.state == nil || time.Since(h.state.createdAt) < rotateAfter {
+			h.mu.Unlock()
+			continue
+		}
+		state := h.state
+		atomic.StoreInt32(&state.retired, 1)
+		stop := h.keepStop
+		h.keepStop = nil
+		h.state = nil
+		h.client = nil
+		if h.primary {
+			c.mu.Lock()
+			c.Client = nil
+			c.mu.Unlock()
+		}
+		h.mu.Unlock()
+
+		if stop != nil {
+			close(stop)
+		}
+		// 池里的空闲通道直接回收，让旧连接能尽快关闭
+		if transport != nil {
+			transport.CloseIdleConnections()
+		}
+
+		age := time.Since(state.createdAt).Round(time.Second)
+		active := atomic.LoadInt32(&state.active)
+		if active == 0 {
+			state.client.Close()
+			log.Printf("SSH 连接已使用 %s，已重建以保持链路质量", age)
+			continue
+		}
+
+		// 还有在途传输：让它们在新连接上不受影响地跑完，
+		// trackedConn 会在最后一个通道关闭时关闭旧连接；超时则强制回收，避免泄漏
+		time.AfterFunc(rotateGrace, func() {
+			if atomic.LoadInt32(&state.active) > 0 {
+				log.Printf("SSH 旧连接的在途传输超过 %s 仍未结束，强制回收", rotateGrace)
+			}
+			state.client.Close()
+		})
+		log.Printf("SSH 连接已使用 %s，已切换新连接（%d 个在途传输继续在旧连接上完成）", age, active)
+	}
+}
+
 // ProxyTerminal 启动本地 HTTP 代理。
 // setSystemProxy 为 true 时会把系统代理指向本地端口，退出时恢复；
 // 为 false 时只监听 127.0.0.1，适合与 ClashX 等代理管理工具共存。
@@ -815,7 +992,28 @@ func (c *Cli) ProxyTerminal(port string, setSystemProxy bool) error {
 	}
 	// 预先创建明文 HTTP 的连接池，退出时才能安全回收
 	c.proxyTransport()
-	log.Printf("代理已启动: 127.0.0.1:%s -> %s@%s:%d", port, c.Username, c.IP, c.Port)
+	c.dnsMu.RLock()
+	dnsServer := c.dnsServer
+	dohURL := c.dohURL
+	c.dnsMu.RUnlock()
+	if dohURL != "" {
+		log.Printf("隧道 DNS: %s（DoH，仅查询 A 记录）", dohURL)
+	} else if dnsServer != "" {
+		log.Printf("隧道 DNS: %s（TCP，仅查询 A 记录）", dnsServer)
+	}
+	if rotateAfter := c.rotateInterval(); rotateAfter > 0 {
+		log.Printf("SSH 连接最长存活 %s，超过后重建（在途传输会继续完成）", rotateAfter)
+	}
+	if n := c.poolSizeValue(); n > 1 {
+		log.Printf("SSH 连接池: %d 条连接，通道轮询分配", n)
+	}
+
+	rotateStop := make(chan struct{})
+	defer close(rotateStop)
+	if c.rotateInterval() > 0 {
+		go c.rotateLoop(rotateStop)
+	}
+	log.Printf("代理已启动: 127.0.0.1:%s -> %s@%s:%d (binary %s)", port, c.Username, c.IP, c.Port, binaryBuildTime())
 
 	server := &http.Server{
 		Addr: ":" + port,
@@ -835,6 +1033,8 @@ func (c *Cli) ProxyTerminal(port string, setSystemProxy bool) error {
 			log.Fatalf("服务器启动失败: %v", err)
 		}
 	}()
+	// 代理已在监听，后台把连接池的其余连接建好，不阻塞首批请求
+	go c.WarmPool()
 	<-sigChan
 	fmt.Println("接收到中断信号，正在关闭服务...")
 
@@ -853,25 +1053,22 @@ func (c *Cli) ProxyTerminal(port string, setSystemProxy bool) error {
 	return nil
 }
 
-// shutdown 关闭当前 SSH 连接并停止心跳探测
-func (c *Cli) shutdown() {
-	c.mu.Lock()
-	stop := c.keepAliveStop
-	c.keepAliveStop = nil
-	client := c.Client
-	c.Client = nil
-	transport := c.transport
-	c.mu.Unlock()
+// binaryBuildTime 返回可执行文件的构建时间，方便确认运行的是哪一版
+func binaryBuildTime() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "unknown"
+	}
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return "unknown"
+	}
+	return fi.ModTime().Format("2006-01-02 15:04:05")
+}
 
-	if stop != nil {
-		close(stop)
-	}
-	if client != nil {
-		client.Close()
-	}
-	if transport != nil {
-		transport.CloseIdleConnections()
-	}
+// shutdown 关闭连接池中的全部 SSH 连接并停止心跳探测
+func (c *Cli) shutdown() {
+	c.shutdownConns()
 }
 
 // 通过SSH隧道处理HTTP请求。

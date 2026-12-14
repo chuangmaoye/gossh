@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"github.com/jinzhu/configor"
 	"github.com/spf13/cobra"
@@ -27,6 +28,8 @@ var (
 	Port           string
 	NoSystemProxy  bool
 	DNSServer      string
+	RotateInterval time.Duration
+	PoolSize       int
 )
 
 func init() {
@@ -51,7 +54,9 @@ func init() {
 	RootCmd.Flags().StringVarP(&Config, "config", "c", "", "配置文件")
 	porxyCmd.Flags().StringVarP(&Port, "port", "p", "8080", "端口")
 	porxyCmd.Flags().BoolVarP(&NoSystemProxy, "no-system-proxy", "n", false, "只启动本地代理，不修改系统代理（与 ClashX 等共存时使用）")
-	porxyCmd.Flags().StringVar(&DNSServer, "dns", "", "通过隧道使用的 DNS 服务器，如 8.8.8.8:53（服务端 DNS 被污染时使用）")
+	porxyCmd.Flags().StringVar(&DNSServer, "dns", "", "通过隧道使用的 DNS：IP[:端口] 或 DoH 地址，如 8.8.8.8:53、https://1.1.1.1/dns-query（服务端 DNS 被污染时使用）")
+	porxyCmd.Flags().DurationVar(&RotateInterval, "rotate", 5*time.Minute, "SSH 连接最长存活时间，超过后重建（在途传输会继续完成，0 表示不重建）")
+	porxyCmd.Flags().IntVar(&PoolSize, "pool", 2, "同时使用的 SSH 连接数（1-8）；多条连接可绕开单连接限速与队头阻塞")
 }
 
 func GetCurrentDir() string {
